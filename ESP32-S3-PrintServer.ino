@@ -95,6 +95,7 @@
 #include "UsbStreamPolicy.h"
 #include <Preferences.h>
 #include <WebServer.h>
+#include <Update.h>
 #include <Adafruit_NeoPixel.h>
 #include "esp_eap_client.h" // WPA2-Enterprise (PEAP/TTLS+MSCHAPv2) — актуальный заголовок для IDF 5.1+;
                             // старый esp_wpa2.h убран из SDK и даёт ошибку компиляции "Use esp_eap_client.h instead"
@@ -124,6 +125,9 @@
 
 #include "EspUsbHost.h"
 #include "LedTypes.h"
+#include <driver/gpio.h>
+#include <esp_log.h>
+#include <esp_system.h>
 
 // ==================== НАСТРОЙКИ ====================
 
@@ -296,6 +300,40 @@ SupplyUsbS3 supplyUsb;
 uint8_t activePrinterInterface=0;
 
 bool deviceIdPending=false;
+
+// ---- HBP validation diagnostics (GET /api/diag, no secrets) ----
+bool usbBeginOk = false;
+uint8_t deviceIdAttempts = 0;
+uint32_t deviceIdLastMs = 0;
+bool deviceIdLastOk = false;
+size_t deviceIdLastGot = 0;
+uint8_t deviceIdHead[24] = {0};
+size_t deviceIdHeadLen = 0;
+char deviceIdNote[96] = "";
+// ---- OTA update (POST /api/ota, multipart field "firmware") ----
+String otaError;
+size_t otaBytes = 0;
+bool otaInProgress = false;
+static char diagLogBuf[8192];
+static size_t diagLogPos = 0;
+static bool diagLogWrapped = false;
+static void diagLogAppend(const char* s, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    diagLogBuf[diagLogPos++] = s[i];
+    if (diagLogPos >= sizeof(diagLogBuf)) { diagLogPos = 0; diagLogWrapped = true; }
+  }
+}
+static int diagLogVprintf(const char* fmt, va_list ap) {
+  char b[512];
+  int n = vsnprintf(b, sizeof(b), fmt, ap);
+  if (n > 0) {
+    size_t len = (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1;
+    diagLogAppend(b, len);
+    if (len == 0 || b[len - 1] != '\n') diagLogAppend("\n", 1);
+  }
+  return n;
+}
+
 String deviceUuid;              // стабильный uuid, хранится в NVS — используется как UPnP UDN
 uint32_t lastSsdpAnnounceMs = 0;
 char ssdpRecvBuf[600];
@@ -1128,12 +1166,12 @@ void handleAirPrintSettings() {
     page += "</option>";
   }
   page += "</select></label><label><span data-ru='Язык печати IPP'>Output language</span><br><select name='language'>";
-  for(const char* v : {"auto","pcl5","pcl6","ps"}) {
+  for(const char* v : {"auto","pcl5","pcl6","ps","hbp"}) {
     page += "<option value='" + String(v) + "'";
     if(mobileLanguage==v) page += " selected";
-    if(strcmp(v,"auto")==0) page += " data-ru='Авто (PCL XL &gt; PCL 5 &gt; PS)'";
+    if(strcmp(v,"auto")==0) page += " data-ru='Авто (PCL XL &gt; PCL 5 &gt; PS &gt; HBP)'";
     page += ">";
-    page += strcmp(v,"auto")==0 ? "Auto (PCL XL > PCL 5 > PS)" : strcmp(v,"pcl5")==0 ? "PCL 5" : strcmp(v,"pcl6")==0 ? "PCL XL (PCL 6)" : "PostScript";
+    page += strcmp(v,"auto")==0 ? "Auto (PCL XL > PCL 5 > PS > HBP)" : strcmp(v,"pcl5")==0 ? "PCL 5" : strcmp(v,"pcl6")==0 ? "PCL XL (PCL 6)" : strcmp(v,"ps")==0 ? "PostScript" : "HBP (Brother host-based)";
     page += "</option>";
   }
   page += "</select><br><span data-ru='Выбран'>Active</span>: " + (mobileIpp.outputLanguage()==mobileprint::OutputLanguage::None?portalLabel("None","Не выбран"):String(mobileprint::outputLanguageName(mobileIpp.outputLanguage()))) +
@@ -1180,6 +1218,8 @@ void handleAirPrintSettings() {
   page += langs.pclXL ? "<span data-ru='Заявлен'>Declared</span>" : langs.declared.empty() ? "<span data-ru='Нет данных'>Unknown</span>" : "<span data-ru='Не заявлен'>Not declared</span>";
   page += "<br>PostScript: ";
   page += langs.postscript ? "<span data-ru='Заявлен'>Declared</span>" : langs.declared.empty() ? "<span data-ru='Нет данных'>Unknown</span>" : "<span data-ru='Не заявлен'>Not declared</span>";
+  page += "<br>HBP: ";
+  page += langs.hbp ? "<span data-ru='Заявлен'>Declared</span>" : langs.declared.empty() ? "<span data-ru='Нет данных'>Unknown</span>" : "<span data-ru='Не заявлен'>Not declared</span>";
   page += "</p><p><span data-ru='Данные принтера; совместимость языка проверяется печатью.'>Reported capabilities only; raster compatibility requires a print test.</span></p>";
   String id=printerDeviceId; id.replace("&","&amp;"); id.replace("<","&lt;"); id.replace(">","&gt;");
   page += "<h3><span data-ru='Идентификатор устройства IEEE 1284'>IEEE 1284 Device ID</span></h3><pre style='white-space:pre-wrap;overflow-wrap:anywhere'>" + (id.length()?id:String("<span data-ru='Нет данных'>Unavailable</span>")) + "</pre>";
@@ -1191,7 +1231,7 @@ void handleAirPrintSave() {
   if (!requirePortalAuth()) return;
   if (mobileIpp.busy() || printerIsBusyPrinting) { configServer.send(409, "text/plain", "Print job active"); return; }
   String p = configServer.arg("profile"), d = configServer.arg("duplex"), lang = configServer.arg("language");
-  if (!(p == "auto" || p == "mono" || p == "color") || !(d == "auto" || d == "off" || d == "on") || !(lang=="auto" || lang=="pcl5" || lang=="pcl6" || lang=="ps")) {
+  if (!(p == "auto" || p == "mono" || p == "color") || !(d == "auto" || d == "off" || d == "on") || !(lang=="auto" || lang=="pcl5" || lang=="pcl6" || lang=="ps" || lang=="hbp")) {
     configServer.send(400, "text/plain", "Bad settings"); return;
   }
   airprintEnabled = configServer.hasArg("air"); mobileProfile = p; mobileDuplex = d; mobileLanguage=lang;
@@ -1258,6 +1298,386 @@ void handleApiStatus() {
   j += "}";
 
   configServer.send(200, "application/json; charset=utf-8", j);
+}
+
+// ---- HBP validation diagnostics: GET /api/diag, POST /api/vbus ----
+
+// Forward raw bytes from the HTTP body to the printer over USB.
+// POST /api/rawtest?len=N[&chunk=512][&mode=sync|queue][&fill=0][&gap=0]
+// sync: one blocking usb.vendorWrite() per chunk (1 s timeout, then
+// halt/flush/clear of the bulk OUT endpoint). queue: normal sendToPrinter().
+// ---- raw USB OUT diagnostics ----
+// Fill mode:   POST '/api/rawtest?len=N&chunk=C&mode=sync|queue&fill=0&gap=ms&in=N'
+// Upload mode: POST multipart/form-data field "firmware" to '/api/rawup?chunk=C&mode=sync|gap=ms&in=N'
+// Optional "in=N" reads up to N bytes from bulk IN after the write and returns them as hex.
+// NOTE: keep the upload handler on a separate URI. ESP32 WebServer 3.x treats any
+// non-multipart POST to a route that has an upload handler as a "raw" request and
+// invokes that upload handler with _currentUpload == nullptr, so configServer.upload()
+// would dereference null and panic. /api/rawtest therefore has no upload handler.
+static bool rtSeen = false, rtActive = false, rtSync = true;
+static size_t rtLen = 0, rtRecv = 0, rtFwd = 0, rtChunk = 512, rtInLen = 0, rtGotIn = 0;
+static unsigned rtChunks = 0, rtFails = 0;
+static uint32_t rtStart = 0, rtMaxMs = 0, rtGapMs = 0;
+static int rtFill = 0;
+static uint8_t rtAddr = 0, rtInBuf[512];
+static String rtErr, rtInHex;
+
+// Survives panic/WDT resets so /api/diag can show where the last rawtest stopped.
+RTC_NOINIT_ATTR uint32_t rtRtcMagic;
+RTC_NOINIT_ATTR uint32_t rtRtcStage;
+RTC_NOINIT_ATTR uint32_t rtRtcMs;
+static void rtMark(uint32_t stage) { rtRtcMagic = 0x52545354u; rtRtcStage = stage; rtRtcMs = millis(); }
+
+// Panic resets clear RTC_NOINIT on this build, so keep the last rawtest
+// breadcrumb in NVS where it survives any reset.
+static void rtCrumb(uint8_t c) {
+  Preferences p;
+  if (p.begin("rtdbg", false)) { p.putUChar("c", c); p.putULong("ms", millis()); p.end(); }
+}
+
+static bool rtInitFromArgs(bool upload) {
+  rtMark(1); rtCrumb(20);
+  rtSeen = true; rtActive = false;
+  rtLen = !upload && configServer.hasArg("len") ? (size_t)strtoul(configServer.arg("len").c_str(), nullptr, 10) : 0;
+  rtChunk = configServer.hasArg("chunk") ? (size_t)strtoul(configServer.arg("chunk").c_str(), nullptr, 10) : (upload ? 1436 : 512);
+  if (rtChunk < 64 || rtChunk > 8192) rtChunk = upload ? 1436 : 512;
+  rtSync = !configServer.hasArg("mode") || configServer.arg("mode") != "queue";
+  rtGapMs = configServer.hasArg("gap") ? (uint32_t)strtoul(configServer.arg("gap").c_str(), nullptr, 10) : 0;
+  rtFill = (!upload && configServer.hasArg("fill")) ? (int)strtoul(configServer.arg("fill").c_str(), nullptr, 0) : 0;
+  rtInLen = configServer.hasArg("in") ? (size_t)strtoul(configServer.arg("in").c_str(), nullptr, 10) : 0;
+  if (rtInLen > sizeof(rtInBuf)) rtInLen = sizeof(rtInBuf);
+  rtRecv = rtFwd = rtChunks = rtFails = 0; rtMaxMs = 0; rtGotIn = 0; rtErr = ""; rtInHex = "";
+  rtStart = millis(); rtAddr = printerAddress; rtCrumb(21);
+  if (!printerReady || !printerAddress) { rtErr = "printer not ready"; rtSeen = false; return false; }
+  if (printerIsBusyPrinting || mobileIpp.busy()) { rtErr = "printer busy"; rtSeen = false; return false; }
+  rtActive = true; rtMark(2);
+  if (rtSync) usb.vendorSetAutoZlp(false, rtAddr);
+  rtMark(3); rtCrumb(22);
+  return true;
+}
+
+static bool rtForward(const uint8_t *buf, size_t n) {
+  size_t off = 0;
+  while (off < n && rtActive) {
+    const size_t part = (n - off) < rtChunk ? (n - off) : rtChunk;
+    const uint32_t t0 = millis();
+    if (rtChunks < 16) rtCrumb(rtSync ? 30 : 40);
+    rtMark(rtSync ? 10 : 20);
+    const bool ok = rtSync ? usb.vendorWrite(buf + off, part, rtAddr) : sendToPrinter(buf + off, part);
+    rtMark(rtSync ? 11 : 21);
+    if (rtChunks < 16) rtCrumb(rtSync ? 31 : 41);
+    const uint32_t dt = millis() - t0;
+    if (dt > rtMaxMs) rtMaxMs = dt;
+    rtChunks++;
+    if (!ok) {
+      rtFails++;
+      rtErr = String(rtSync ? "vendorWrite failed: " : "sendToPrinter failed: ") + usb.lastErrorName();
+      rtActive = false;
+      return false;
+    }
+    rtFwd += part; off += part;
+    if (rtGapMs) delay(rtGapMs);
+  }
+  return rtActive;
+}
+
+static void rtFinish() {
+  rtMark(30); rtCrumb(50);
+  if (rtActive) { rtActive = false; if (rtSync) usb.vendorSetAutoZlp(true, rtAddr); }
+  else if (rtSync && rtStart) usb.vendorSetAutoZlp(true, rtAddr);
+  rtMark(31); rtCrumb(51);
+  if (rtInLen && !rtErr.length() && rtFails == 0 && printerReady && printerAddress == rtAddr) {
+    size_t n = 0;
+    rtMark(32);
+    if (usb.vendorReadSync(rtInBuf, rtInLen, &n, 1500, rtAddr) && n) {
+      rtGotIn = n; char hb[3];
+      for (size_t i = 0; i < n; ++i) { snprintf(hb, sizeof(hb), "%02x", rtInBuf[i]); rtInHex += hb; }
+    } else if (!rtErr.length()) rtErr = String("in read: ") + usb.lastErrorName();
+  }
+}
+
+static String rtJson() {
+  String j = "{\"ok\":";
+  j += (rtFails == 0 && !rtErr.length() && (!rtLen || rtFwd == rtLen)) ? "true" : "false";
+  j += ",\"mode\":\"" + String(rtSync ? "sync" : "queue") + "\",\"len\":" + String((unsigned)rtLen);
+  j += ",\"received\":" + String((unsigned)rtRecv) + ",\"forwarded\":" + String((unsigned)rtFwd);
+  j += ",\"chunks\":" + String(rtChunks) + ",\"fails\":" + String(rtFails);
+  j += ",\"elapsedMs\":" + String((unsigned long)(millis() - rtStart)) + ",\"maxChunkMs\":" + String((unsigned long)rtMaxMs);
+  j += ",\"error\":\"" + jsonEscape(rtErr) + "\",\"usbError\":\"" + jsonEscape(String(usb.lastErrorName())) + "\"";
+  j += ",\"inGot\":" + String((unsigned)rtGotIn) + ",\"inHex\":\"" + rtInHex + "\"}";
+  return j;
+}
+
+void handleRawTestUpload() {
+  // Reject the WebServer "raw" (non-multipart) callback path without touching upload().
+  if (!configServer.header("Content-Type").startsWith("multipart/")) {
+    if (!rtErr.length()) rtErr = "multipart/form-data required";
+    rtSeen = false; rtActive = false;
+    return;
+  }
+  HTTPUpload &u = configServer.upload();
+  rtCrumb(60 + (u.status < 8 ? (uint8_t)u.status : 7));
+  if (u.status == UPLOAD_FILE_START) {
+    rtInitFromArgs(true);
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (rtActive) {
+      rtRecv += u.currentSize;
+      if (u.currentSize) rtForward(u.buf, u.currentSize);
+    }
+  } else if (u.status == UPLOAD_FILE_END || u.status == UPLOAD_FILE_ABORTED) {
+    if (u.status == UPLOAD_FILE_ABORTED && !rtErr.length()) rtErr = "upload aborted";
+    rtFinish();
+  }
+}
+
+void handleRawUploadDone() {
+  if (!requirePortalAuth()) return;
+  if (!rtSeen) {
+    if (!rtErr.length()) rtErr = "no upload";
+    configServer.send(400, "application/json; charset=utf-8", rtJson());
+    return;
+  }
+  // Multipart upload path: upload callbacks already forwarded the data.
+  rtMark(40); rtCrumb(3);
+  rtSeen = false;
+  String j = rtJson(); rtCrumb(4);
+  DIAG_LOGE("USB", "rawup len=%u recv=%u fwd=%u chunks=%u fails=%u elapsed=%lu max=%lu in=%u err=%s",
+            unsigned(rtLen), unsigned(rtRecv), unsigned(rtFwd), rtChunks, rtFails,
+            (unsigned long)(millis() - rtStart), (unsigned long)rtMaxMs, unsigned(rtGotIn), rtErr.c_str());
+  configServer.send(200, "application/json; charset=utf-8", j); rtCrumb(5);
+}
+
+void handleApiRawTest() {
+  rtCrumb(1);
+  if (!requirePortalAuth()) return;
+  rtCrumb(2);
+  rtCrumb(6);
+  if (!rtInitFromArgs(false)) {
+    rtCrumb(7);
+    configServer.send(503, "application/json; charset=utf-8", rtJson());
+    rtCrumb(8);
+    return;
+  }
+  rtCrumb(9);
+  if (!rtLen) { rtActive = false; rtSeen = false; rtErr = "len required"; rtCrumb(10); configServer.send(400, "application/json; charset=utf-8", rtJson()); rtCrumb(11); return; }
+  uint8_t *buf = (uint8_t *)malloc(rtChunk);
+  if (!buf) { rtActive = false; rtSeen = false; rtErr = "no memory"; configServer.send(500, "application/json; charset=utf-8", rtJson()); return; }
+  rtCrumb(12);
+  size_t sent = 0;
+  while (sent < rtLen && rtActive) {
+    const size_t part = (rtLen - sent) < rtChunk ? (rtLen - sent) : rtChunk;
+    memset(buf, rtFill, part);
+    const size_t before = rtFwd;
+    rtForward(buf, part);
+    sent += rtFwd - before;
+  }
+  free(buf); rtCrumb(13);
+  rtRecv = sent;
+  rtFinish(); rtCrumb(14);
+  rtSeen = false;
+  rtMark(41);
+  const String j = rtJson(); rtCrumb(15);
+  rtMark(42);
+  DIAG_LOGE("USB", "rawtest %s len=%u recv=%u fwd=%u chunks=%u fails=%u elapsed=%lu max=%lu err=%s",
+            rtSync ? "sync" : "queue", unsigned(rtLen), unsigned(rtRecv), unsigned(rtFwd), rtChunks, rtFails,
+            (unsigned long)(millis() - rtStart), (unsigned long)rtMaxMs, rtErr.c_str());
+  configServer.send(200, "application/json; charset=utf-8", j); rtCrumb(16);
+}
+
+void handleApiDiag() {
+  if (!requirePortalAuth()) return;
+  String head; char hb[3];
+  for (size_t i = 0; i < deviceIdHeadLen; ++i) { snprintf(hb, sizeof(hb), "%02x", deviceIdHead[i]); head += hb; }
+  String log;
+  if (diagLogWrapped) {
+    for (size_t i = diagLogPos; i < sizeof(diagLogBuf); ++i) log += diagLogBuf[i];
+    for (size_t i = 0; i < diagLogPos; ++i) log += diagLogBuf[i];
+  } else {
+    for (size_t i = 0; i < diagLogPos; ++i) log += diagLogBuf[i];
+  }
+  String j = "{";
+  j += "\"gpio4\":" + String((int)gpio_get_level(GPIO_NUM_4)) + ",";
+  j += "\"usbBeginOk\":" + String(usbBeginOk ? "true" : "false") + ",";
+  j += "\"usbReady\":" + String(usb.ready() ? "true" : "false") + ",";
+  j += "\"usbError\":\"" + jsonEscape(String(usb.lastErrorName())) + "\",";
+  j += "\"printerReady\":" + String(printerReady ? "true" : "false") + ",";
+  j += "\"printerHasIssue\":" + String(printerHasIssue ? "true" : "false") + ",";
+  j += "\"portStatus\":" + String(usbPortStatus) + ",";
+  j += "\"deviceIdAttempts\":" + String((int)deviceIdAttempts) + ",";
+  j += "\"deviceIdPending\":" + String(deviceIdPending ? "true" : "false") + ",";
+  j += "\"deviceIdLastOk\":" + String(deviceIdLastOk ? "true" : "false") + ",";
+  j += "\"deviceIdLastGot\":" + String((int)deviceIdLastGot) + ",";
+  j += "\"deviceIdHead\":\"" + head + "\",";
+  j += "\"deviceIdNote\":\"" + jsonEscape(String(deviceIdNote)) + "\",";
+  j += "\"deviceId\":\"" + jsonEscape(printerDeviceId) + "\",";
+  j += "\"resetReason\":" + String((int)esp_reset_reason()) + ",";
+  j += "\"uptime\":" + String(millis() / 1000) + ",";
+  EspUsbHostVendorWriteStats ws = usb.vendorWriteStats(printerAddress);
+  j += "\"usbw\":{\"submitted\":" + String((unsigned)ws.submitted) + ",\"completed\":" + String((unsigned)ws.completed) +
+       ",\"errors\":" + String((unsigned)ws.errors) + ",\"full\":" + String((unsigned)ws.queueFullEvents) +
+       ",\"bytes\":" + String((unsigned long long)ws.bytes) + "},";
+  j += "\"ipp\":{" + mobileIpp.diag() + "},";
+  j += "\"rt\":{\"stage\":" + String(rtRtcMagic == 0x52545354u ? (long)rtRtcStage : -1L) +
+       ",\"ms\":" + String(rtRtcMagic == 0x52545354u ? (unsigned long)rtRtcMs : 0UL) + "},";
+  { Preferences p; uint8_t c = 0; unsigned long cms = 0;
+    if (p.begin("rtdbg", true)) { c = p.getUChar("c", 0); cms = p.getULong("ms", 0); p.end(); }
+    j += "\"crumb\":" + String((unsigned)c) + ",\"crumbMs\":" + String(cms) + ","; }
+  j += "\"log\":\"" + jsonEscape(log) + "\"";
+  j += "}";
+  configServer.send(200, "application/json; charset=utf-8", j);
+}
+
+void handleApiUsbReset();
+
+// Drops all host-side printer state (same fields as the disconnect callback).
+// Used before a VBUS power cycle / host restart so no stale endpoint or queue
+// survives when the USB disconnect event is missed.
+static void clearPrinterUsbState() {
+  ++supplyGeneration;
+  if (printerAddress) usb.vendorWriteQueueEnd(printerAddress);
+  printerReady = false;
+  printerAddress = 0;
+  usbPortStatus = -1;
+  lastPrinterStatusRaw = "";
+  printerHasIssue = false;
+  printerIsBusyPrinting = false;
+  printerManufacturer = "";
+  printerProduct = "";
+  printerSerial = "";
+  printerDeviceId = ""; deviceIdPending = false;
+  recomputeIdleLedState();
+}
+
+void handleApiVbus() {
+  if (!requirePortalAuth()) return;
+  bool on = gpio_get_level(GPIO_NUM_4) != 0;
+  if (configServer.hasArg("on")) on = configServer.arg("on") != "0";
+  // cycle=<ms>: VBUS low for <ms> then high. cycle=1 means the default 5000 ms.
+  // cycle=0 (or any non-positive value) does NOT cycle, so "cycle=0" cannot
+  // accidentally unplug the printer.
+  uint32_t cycleMs = 0;
+  if (configServer.hasArg("cycle")) {
+    long v = strtol(configServer.arg("cycle").c_str(), nullptr, 10);
+    if (v > 0) {
+      if (v == 1) v = 5000;
+      if (v < 500) v = 500;
+      if (v > 15000) v = 15000;
+      cycleMs = (uint32_t)v;
+    }
+  }
+  if (cycleMs) {
+    gpio_set_level(GPIO_NUM_4, 0);
+    clearPrinterUsbState();
+    delay(cycleMs);
+    on = true;
+  }
+  gpio_set_level(GPIO_NUM_4, on ? 1 : 0);
+  String j = "{\"on\":" + String(on ? "true" : "false") + ",\"level\":" + String((int)gpio_get_level(GPIO_NUM_4)) +
+             ",\"cycleMs\":" + String((unsigned long)cycleMs) + "}";
+  configServer.send(200, "application/json; charset=utf-8", j);
+}
+
+// Restarts the USB host stack (esp_usb_host end/begin) without touching VBUS.
+// Recovers from a wedged host/enumeration when a VBUS cycle alone is not enough.
+void handleApiUsbReinit() {
+  if (!requirePortalAuth()) return;
+  if (printerIsBusyPrinting || mobileIpp.busy()) {
+    configServer.send(409, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"busy printing\"}");
+    return;
+  }
+  const uint32_t t0 = millis();
+  clearPrinterUsbState();
+  usb.end();
+  delay(300);
+  usbBeginOk = usb.begin();
+  if (!usbBeginOk) DIAG_LOGE("USB", "host reinit failed: %s", usb.lastErrorName());
+  String j = "{\"ok\":" + String(usbBeginOk ? "true" : "false") + ",\"usbBeginOk\":" + String(usbBeginOk ? "true" : "false") +
+             ",\"elapsedMs\":" + String((unsigned long)(millis() - t0)) + "}";
+  configServer.send(200, "application/json; charset=utf-8", j);
+}
+
+// Printer-class SOFT_RESET (bRequest=2, interface recipient) plus status read.
+// Clears a stale partial job inside the printer without cycling USB VBUS.
+void handleApiUsbReset() {
+  if (!requirePortalAuth()) return;
+  if (!printerReady || !printerAddress) {
+    configServer.send(503, "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"printer not ready\"}");
+    return;
+  }
+  const uint8_t addr = printerAddress;
+  size_t len1 = 0, len2 = 0;
+  const bool r1 = usb.vendorControlTransfer(0x21, 0x02, 0, uint16_t(activePrinterInterface), nullptr, 0, &len1, addr, 1500);
+  const bool r2 = usb.vendorControlTransfer(0x21, 0x02, 0, uint16_t(activePrinterInterface << 8), nullptr, 0, &len2, addr, 1500);
+  delay(600);
+  uint8_t raw[2] = {0, 0}; size_t got = 0;
+  const bool st = usb.vendorControlTransfer(0xA1, 0x01, 0, uint16_t(activePrinterInterface), raw, 1, &got, addr, 1500);
+  DIAG_LOGE("USB", "class soft reset wIndex=%u/%u: r1=%d r2=%d statusOk=%d got=%u val=0x%02x",
+            unsigned(activePrinterInterface), unsigned(activePrinterInterface << 8), int(r1), int(r2), int(st), unsigned(got), unsigned(raw[0]));
+  String j = "{\"ok\":" + String((r1 || r2) ? "true" : "false") + ",\"r1\":" + String(r1 ? "true" : "false") +
+             ",\"r2\":" + String(r2 ? "true" : "false") + ",\"statusOk\":" + String(st ? "true" : "false") +
+             ",\"portStatus\":" + String((unsigned)raw[0]) + "}";
+  configServer.send(200, "application/json; charset=utf-8", j);
+}
+
+// ---- OTA: curl -u admin:PASS -F firmware=@printserver.bin http://IP/api/ota ----
+void handleOtaUpload() {
+  // Guard against the WebServer "raw" callback path for non-multipart POSTs:
+  // there _currentUpload is null and configServer.upload() would panic.
+  if (!configServer.header("Content-Type").startsWith("multipart/")) {
+    otaInProgress = false;
+    if (!otaError.length()) otaError = "multipart/form-data required";
+    return;
+  }
+  HTTPUpload &u = configServer.upload();
+  if (u.status == UPLOAD_FILE_START) {
+    otaError = "";
+    otaBytes = 0;
+    otaInProgress = true;
+    if (printerIsBusyPrinting || mobileIpp.busy()) {
+      otaError = "busy printing";
+      return;
+    }
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+      otaError = Update.errorString();
+      Update.printError(Serial);
+    }
+    Serial.printf("[OTA] start %s\n", u.filename.c_str());
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (!otaError.length() && Update.isRunning()) {
+      if (Update.write(u.buf, u.currentSize) != u.currentSize) {
+        otaError = Update.errorString();
+        Update.printError(Serial);
+      } else {
+        otaBytes += u.currentSize;
+      }
+    }
+  } else if (u.status == UPLOAD_FILE_END) {
+    otaInProgress = false;
+    if (!otaError.length() && Update.end(true)) {
+      otaBytes = u.totalSize;
+      Serial.printf("[OTA] success %u bytes, rebooting\n", unsigned(otaBytes));
+    } else if (!otaError.length()) {
+      otaError = Update.errorString();
+      Update.printError(Serial);
+    }
+  } else if (u.status == UPLOAD_FILE_ABORTED) {
+    otaInProgress = false;
+    Update.abort();
+    otaError = "aborted";
+  }
+}
+
+void handleOtaDone() {
+  if (!requirePortalAuth()) return;
+  if (!otaError.length() && otaBytes > 0 && !otaInProgress) {
+    String j = "{\"ok\":true,\"bytes\":" + String((unsigned)otaBytes) + ",\"rebooting\":true}";
+    configServer.send(200, "application/json; charset=utf-8", j);
+    delay(1000);
+    ESP.restart();
+    return;
+  }
+  String j = "{\"ok\":false,\"error\":\"" + jsonEscape(otaError.length() ? otaError : String("no firmware written")) + "\"}";
+  configServer.send(400, "application/json; charset=utf-8", j);
 }
 
 // Карточный дашборд в духе современных веб-панелей: статичная разметка
@@ -1462,6 +1882,13 @@ void ensurePortalRunning() {
   configServer.on("/set-portal-pass", HTTP_POST, handlePortalPasswordSave);
   configServer.on("/api/wifi-scan", HTTP_GET, handleWifiScanApi);
   configServer.on("/api/status", HTTP_GET, handleApiStatus);
+  configServer.on("/api/rawtest", HTTP_POST, handleApiRawTest);
+  configServer.on("/api/rawup", HTTP_POST, handleRawUploadDone, handleRawTestUpload);
+  configServer.on("/api/diag", HTTP_GET, handleApiDiag);
+  configServer.on("/api/vbus", HTTP_POST, handleApiVbus);
+  configServer.on("/api/usbreset", HTTP_POST, handleApiUsbReset);
+  configServer.on("/api/usbreinit", HTTP_POST, handleApiUsbReinit);
+  configServer.on("/api/ota", HTTP_POST, handleOtaDone, handleOtaUpload);
   configServer.on("/airprint", HTTP_GET, handleAirPrintSettings);
   configServer.on("/airprint", HTTP_POST, handleAirPrintSave);
   configServer.on("/printer-pjl", HTTP_POST, handleManualPjlStatus);
@@ -1478,6 +1905,10 @@ void ensurePortalRunning() {
   configServer.on(UPNP_DESCRIPTION_PATH, HTTP_GET, handleUpnpDescription);
   configServer.onNotFound(handleConfigNotFound);
   configServer.begin();
+  // Needed by the upload callbacks to distinguish multipart/form-data from the
+  // WebServer "raw" callback path. collectHeaders() (not collectAllHeaders())
+  // keeps a fixed header list so repeated requests do not allocate memory.
+  { static const char *hdrKeys[] = {"Content-Type"}; configServer.collectHeaders(hdrKeys, 1); }
 
   portalStarted = true;
   Serial.println("[Portal] Веб-портал запущен (работает постоянно).");
@@ -1809,6 +2240,11 @@ static void logUsbWriteQueue(const char* reason, uint8_t addr) {
       unsigned(usb.vendorWritePending(addr)),unsigned(usb.vendorWriteQueueFree(addr)),
       unsigned(st.submitted),unsigned(st.completed),unsigned(st.errors),
       (unsigned long long)st.bytes,unsigned(st.zlp));
+  DIAG_LOGE("USB","%s: addr=%u ready=%u pending=%u free=%u sub=%u comp=%u err=%u bytes=%llu zlp=%u",
+      reason,unsigned(addr),unsigned(usb.vendorWriteQueueReady(addr)),
+      unsigned(usb.vendorWritePending(addr)),unsigned(usb.vendorWriteQueueFree(addr)),
+      unsigned(st.submitted),unsigned(st.completed),unsigned(st.errors),
+      (unsigned long long)st.bytes,unsigned(st.zlp));
 }
 static bool printQueueIdle() {
   const uint8_t addr=printerAddress;
@@ -1826,6 +2262,7 @@ static void beginUsbStream(WiFiClient* rawClient, bool ipp = false) {
   usb.vendorSetAutoZlp(streamAutoZlp,streamUsbAddress);
   Serial.printf("[USB] %s stream: auto ZLP=%u, IN on stall=%u\n",
       streamName(),unsigned(streamAutoZlp),unsigned(RAW_LPR_DRAIN_BULK_IN_ON_STALL!=0));
+  DIAG_LOGE("USB","%s stream begin addr=%u autoZlp=%u inOnStall=%u",streamName(),unsigned(streamUsbAddress),unsigned(streamAutoZlp),unsigned(RAW_LPR_DRAIN_BULK_IN_ON_STALL!=0));
 }
 static void endUsbStream() {
   capabilityLastJob=millis();
@@ -1843,15 +2280,22 @@ static size_t streamDrainReply(uint8_t addr) {
   const uint32_t started=millis();
   for(unsigned i=0;i<8 && uint32_t(millis()-started)<250 && streamDeviceValid(addr);++i) {
     size_t n=0;
-    if(!usb.vendorReadSync(buf,sizeof(buf),&n,100,addr)||!n)break;
+    const bool rok=usb.vendorReadSync(buf,sizeof(buf),&n,100,addr);
+    if(!rok||!n){
+      if(streamIsIpp&&i==0)DIAG_LOGE("USB","IPP bulk IN drain: ok=%d n=%u err=%s",int(rok),unsigned(n),usb.lastErrorName());
+      break;
+    }
     if(!streamDeviceValid(addr)||n>sizeof(buf))break;
     total+=n;
     if(streamIsIpp) {
       // Unsolicited language errors may explain an OUT stall. Do not mix
       // those bytes into the IPP response or issue PJL queries mid-job.
+      char hx[200];size_t hp=0;
+      for(size_t k=0;k<n && hp+3<sizeof(hx);++k)hp+=snprintf(hx+hp,sizeof(hx)-hp," %02x",unsigned(buf[k]));
+      hx[hp]=0;
       Serial.print("[IPP] USB IN hex:");
-      for(size_t k=0;k<n;++k)Serial.printf(" %02x",unsigned(buf[k]));
-      Serial.println();
+      Serial.println(hx);
+      DIAG_LOGE("USB","IPP bulk IN n=%u hex:%s",unsigned(n),hx);
     }
     if(rawReplyClient && rawReplyClient->connected()) {
       if(rawReplyClient->write(buf,n)!=n) {rawReplyFailed=true;break;}
@@ -1877,10 +2321,20 @@ static uint8_t* acquirePrintSlot(size_t* capacity,uint8_t addr) {
     if(st.errors>lastKnownWriteErrors)return nullptr;
     const uint32_t now=millis();
     if(st.completed!=completed){completed=st.completed;lastProgress=now;}
-    if(uint32_t(now-lastProgress)>=STREAM_USB_STALL_MS){streamWriteTimedOut=true;break;}
+    if(uint32_t(now-lastProgress)>=STREAM_USB_STALL_MS){
+      streamWriteTimedOut=true;
+      DIAG_LOGE("USB","acquire stall timeout: valid=%d ready=%d pending=%u free=%u",int(streamDeviceValid(addr)),int(usb.vendorWriteQueueReady(addr)),unsigned(usb.vendorWritePending(addr)),unsigned(usb.vendorWriteQueueFree(addr)));
+      break;
+    }
     if(uint32_t(now-lastProgress)>=1000 && uint32_t(now-lastRead)>=1000) {
       if(!reported){logUsbWriteQueue(streamIsIpp?"IPP OUT stalled":rawReplyClient?"RAW OUT stalled":"LPR OUT stalled",addr);reported=true;}
       lastRead=now;streamDrainReply(addr);
+      if(streamIsIpp){
+        auto a=usb.vendorWriteStats(addr);
+        DIAG_LOGE("USB","IPP wait %lus sub=%u comp=%u err=%u full=%u bytes=%llu pending=%u free=%u in=%u",
+          (unsigned long)((now-lastProgress)/1000),unsigned(a.submitted),unsigned(a.completed),unsigned(a.errors),unsigned(a.queueFullEvents),
+          (unsigned long long)a.bytes,unsigned(usb.vendorWritePending(addr)),unsigned(usb.vendorWriteQueueFree(addr)),unsigned(streamReplyBytes));
+      }
     }
   }
   return nullptr;
@@ -1935,16 +2389,19 @@ bool sendToPrinter(const uint8_t *data, size_t len) {
 
     if(streamIsIpp && !ippSlotLogged){
       Serial.printf("[USB] IPP DMA slot=%u bytes\n",unsigned(capacity));ippSlotLogged=true;
+      DIAG_LOGE("USB","IPP DMA slot=%u bytes",unsigned(capacity));
     }
     size_t n = (len - offset) < capacity ? (len - offset) : capacity;
     memcpy(buf, data + offset, n);
 
     if (!usb.vendorWriteSubmit(buf, n, addr)) {
       Serial.println("[USB] Не удалось поставить чанк в очередь записи — прерываем задание.");
+      DIAG_LOGE("USB","submit failed n=%u",unsigned(n));
       usb.vendorWriteRelease(buf, addr);
       return false;
     }
     if(streamUsbActive)streamTail.submitted(n);
+    if(streamIsIpp) DIAG_LOGE("USB","submit off=%u n=%u cap=%u",unsigned(offset),unsigned(n),unsigned(capacity));
     offset += n;
 
     // submit() не ждёт завершения передачи, поэтому реальный сбой шины
@@ -2139,11 +2596,29 @@ bool statusTextIndicatesBusy(const String &status) {
 // Deferred to the Arduino loop rather than the USB callback.
 void readPrinterDeviceId() {
   if(!deviceIdPending||!printerReady||mobileIpp.busy()||printerIsBusyPrinting)return;
-  deviceIdPending=false; uint8_t addr=printerAddress;
+  if(deviceIdAttempts>0 && millis()-deviceIdLastMs<700)return;
+  deviceIdLastMs=millis();
+  uint8_t addr=printerAddress;
   uint8_t raw[1024];size_t got=0;
-  bool ok=usb.vendorControlTransfer(0xA1,0,0,uint16_t(activePrinterInterface)<<8,raw,sizeof(raw),&got,addr,1000);
+  // Interface index in the low byte per USB Printer Class spec; the
+  // previous code used interface<<8. Both are 0 for interface 0.
+  const uint16_t index=(deviceIdAttempts&1)?uint16_t(activePrinterInterface):uint16_t(activePrinterInterface<<8);
+  const uint32_t timeout=deviceIdAttempts<4?1000:2500;
+  bool ok=usb.vendorControlTransfer(0xA1,0,0,index,raw,sizeof(raw),&got,addr,timeout);
   if(!printerReady||printerAddress!=addr)return;
-  if(ok)printerDeviceId=String(printerdiscovery::deviceId(raw,got).c_str());
+  deviceIdAttempts++;
+  deviceIdLastOk=ok; deviceIdLastGot=got;
+  deviceIdHeadLen=got<sizeof(deviceIdHead)?got:sizeof(deviceIdHead);
+  memcpy(deviceIdHead,raw,deviceIdHeadLen);
+  if(ok&&got>0){
+    std::string id=printerdiscovery::deviceId(raw,got);
+    if(!id.empty()){
+      printerDeviceId=String(id.c_str()); deviceIdPending=false;
+      snprintf(deviceIdNote,sizeof(deviceIdNote),"id ok attempt %u got %u",unsigned(deviceIdAttempts),unsigned(got));
+    }else snprintf(deviceIdNote,sizeof(deviceIdNote),"parse rejected attempt %u got %u",unsigned(deviceIdAttempts),unsigned(got));
+  }else snprintf(deviceIdNote,sizeof(deviceIdNote),"xfer attempt %u ok=%d got=%u",unsigned(deviceIdAttempts),int(ok),unsigned(got));
+  if(deviceIdPending&&deviceIdAttempts<12)return; // retry later; descriptor read below runs once
+  deviceIdPending=false;
   supplyInterfaces.clear();
   uint32_t cfgGeneration=supplyGeneration;
   size_t cfgLen=0;
@@ -2186,7 +2661,8 @@ void checkPrinterStatusPeriodic() {
   }
   // An unsupported control request is not a printer fault. Printing remains
   // available for devices which cannot report status over the class request.
-  const bool issue = ok && ((raw & 0x38) != 0x18);
+  // Brother MFC-7420 (HBP-only) answers 0x00: no status flags, not an error.
+  const bool issue = ok && raw != 0 && ((raw & 0x38) != 0x18);
   bool changed = issue != printerHasIssue || printerIsBusyPrinting;
   printerHasIssue = issue;
   printerIsBusyPrinting = false; // physical printing activity is not in this status byte
@@ -2704,6 +3180,7 @@ bool mobileFlush() {
   if(!mobileUsbFailed && !finishStreamFile())mobileUsbFailed=true;
   const bool drained=flushPrinterQueue(10000);
   mobileFlushDone=true;mobileFlushResult=drained && !mobileUsbFailed;
+  DIAG_LOGE("USB","IPP flush drained=%d usbFailed=%d result=%d",int(drained),int(mobileUsbFailed),int(mobileFlushResult));
   return mobileFlushResult;
 }
 void mobileActivity(bool active) {
@@ -2947,6 +3424,7 @@ void handleLprClient(WiFiClient &client) {
 void setup() {
   Serial.begin(115200);
   delay(500);
+  esp_log_set_vprintf(diagLogVprintf); // HBP validation: keep IDF logs for /api/diag
   Serial.println("\n\n=== ESP32 Print Server (WiFi -> USB) ===");
 #ifdef USE_LEGACY_EAP_TLS
   Serial.printf("[WiFi] Legacy EAP TLS build: %s\n", ChulaWiFiClass::tlsInfo());
@@ -2962,10 +3440,20 @@ void setup() {
 
   setupResetButton();
 
+  // Validation board (AirUSB hardware): the USB-A socket's 5 V VBUS is
+  // switched by a load switch on GPIO4 (active high). Upstream has no VBUS
+  // control, so enable it here before starting USB Host. Input+output mode
+  // lets /api/diag read the actual pad level back.
+  gpio_reset_pin(GPIO_NUM_4);
+  gpio_set_direction(GPIO_NUM_4, GPIO_MODE_INPUT_OUTPUT);
+  gpio_set_level(GPIO_NUM_4, 1);
+  delay(100);
+
   usb.onDeviceConnected(onUsbDeviceConnected);
   usb.onDeviceDisconnected(onUsbDeviceDisconnected);
 
-  if (!usb.begin()) {
+  usbBeginOk = usb.begin();
+  if (!usbBeginOk) {
     Serial.printf("[USB] usb.begin() failed: %s\n", usb.lastErrorName());
   } else {
     Serial.println("[USB] USB Host запущен, ждём подключения принтера...");

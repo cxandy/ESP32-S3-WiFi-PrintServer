@@ -8,6 +8,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
+#include <esp_log.h>
+// Arduino.h redefines ESP_LOGE() to log_e(), which is compiled out unless
+// CORE_DEBUG_LEVEL is raised. Call the IDF logger directly so diagnostics
+// reach the /api/diag ring regardless of the Arduino debug level.
+#define DIAG_LOGE(tag, fmt, ...) esp_log_write(ESP_LOG_ERROR, tag, fmt, ##__VA_ARGS__)
 #elif defined(MOBILE_PRINT_PIPELINE_TEST)
 #include <thread>
 #endif
@@ -52,6 +57,7 @@ template<size_t BlockBytes> class RasterBlockQueue {
   }
   void consume(){out_.store(out_.load(std::memory_order_relaxed)+1,std::memory_order_release);}
   size_t peak()const{return peak_;}
+  uint32_t used() const { return in_.load(std::memory_order_acquire) - out_.load(std::memory_order_acquire); }
  private:
   uint8_t* data_=nullptr;
   size_t lengths_[Capacity]{};
@@ -65,6 +71,7 @@ class RasterPipeline {
   explicit RasterPipeline(PwgRaster& r):raster_(r){}
   ~RasterPipeline(){stop();}
   bool active()const{return active_;}
+  uint32_t stage() const { return stage_.load(std::memory_order_acquire); }
   bool start(bool preserveHighResolution=false){
 #if MOBILE_PRINT_PIPELINE
     stop();stats=Stats{};cancel_.store(false);eof_.store(false);done_.store(false);success_=false;
@@ -114,6 +121,7 @@ class RasterPipeline {
   PwgRaster& raster_;
   bool active_=false,success_=false;
   std::atomic<bool> cancel_{false},eof_{false},done_{false};
+  std::atomic<uint32_t> stage_{0};
 #if MOBILE_PRINT_PIPELINE
 #if !defined(ARDUINO_ARCH_ESP32)
   std::thread worker_;
@@ -135,7 +143,11 @@ class RasterPipeline {
     while(!cancel_.load(std::memory_order_acquire)&&!(dst=output.reserve())){waiting=true;pause();}
     if(waiting)stats.outputWait+=rasterClockUs()-t;
     if(!dst||cancel_.load(std::memory_order_acquire))return false;
-    memcpy(dst,p,n);output.commit(n);return true;
+    memcpy(dst,p,n);output.commit(n);
+#if defined(ARDUINO_ARCH_ESP32)
+    DIAG_LOGE("IPP","out block n=%u used=%u row=%u",unsigned(n),unsigned(output.used()),unsigned(raster_.diagRow()));
+#endif
+    return true;
   }
   void run(){
     bool ok=true;uint64_t lastYield=rasterClockUs();
@@ -151,6 +163,7 @@ class RasterPipeline {
       return true;
     };
     while(ok&&cooperate()){
+      stage_.store(1,std::memory_order_relaxed);
       if(!drain()){ok=false;break;}
       size_t n=0;const uint8_t* p=input.peek(n);
       if(!p){
@@ -158,13 +171,15 @@ class RasterPipeline {
           // EOF is published after the last block. Recheck queue after
           // observing it to avoid missing the final concurrent commit.
           p=input.peek(n);
-          if(!p){RasterMeasure t(stats.finish);ok=raster_.finish();break;}
-        }else {RasterMeasure t(stats.inputWait);pause();continue;}
+          if(!p){stage_.store(5,std::memory_order_relaxed);RasterMeasure t(stats.finish);ok=raster_.finish();break;}
+        }else {stage_.store(2,std::memory_order_relaxed);RasterMeasure t(stats.inputWait);pause();continue;}
       }
       size_t i=0;
       while(i<n&&ok){
         if(!cooperate()){ok=false;break;}
+        stage_.store(3,std::memory_order_relaxed);
         if(!drain()){ok=false;break;}
+        stage_.store(4,std::memory_order_relaxed);
         {RasterMeasure t(stats.feed);
 #if MOBILE_PRINT_STREAM_ACCEL
           size_t consumed=0;
@@ -177,8 +192,16 @@ class RasterPipeline {
         }
       }
       input.consume();
+#if defined(ARDUINO_ARCH_ESP32)
+      static uint32_t dbgBlocks=0; ++dbgBlocks;
+      if((dbgBlocks&7u)==1u) DIAG_LOGE("IPP","worker n=%u row=%u state=%u hbpLines=%u outLen=%u outUsed=%u err=%s",unsigned(n),unsigned(raster_.diagRow()),unsigned(raster_.diagState()),unsigned(raster_.diagHbpLines()),unsigned(raster_.diagOutLen()),unsigned(output.used()),raster_.diagError()?raster_.diagError():"");
+#endif
     }
+    stage_.store(9,std::memory_order_relaxed);
     success_=ok&&!cancel_.load(std::memory_order_acquire);
+#if defined(ARDUINO_ARCH_ESP32)
+    DIAG_LOGE("IPP","worker exit ok=%d cancel=%d row=%u state=%u hbpLines=%u err=%s",int(ok),int(cancel_.load(std::memory_order_acquire)),unsigned(raster_.diagRow()),unsigned(raster_.diagState()),unsigned(raster_.diagHbpLines()),raster_.diagError()?raster_.diagError():"");
+#endif
     done_.store(true,std::memory_order_release);
   }
 #endif

@@ -12,6 +12,16 @@
 #ifndef PRINTSERVER_DEBUG
 #define PRINTSERVER_DEBUG 0
 #endif
+// HBP validation: route IPP logs through ESP-IDF so /api/diag captures them.
+#ifdef ARDUINO_ARCH_ESP32
+#include <esp_log.h>
+#ifndef DIAG_LOGE
+#define DIAG_LOGE(tag, fmt, ...) esp_log_write(ESP_LOG_ERROR, tag, fmt, ##__VA_ARGS__)
+#endif
+#define MP_LOG(fmt, ...) DIAG_LOGE("IPP", fmt, ##__VA_ARGS__)
+#else
+#define MP_LOG(fmt, ...) ((void)0)
+#endif
 
 namespace mobileprint {
 class Server {
@@ -23,6 +33,27 @@ class Server {
     : listener_(631), raster_(write), pipeline_(raster_), write_(write), ready_(ready), flush_(flush), activity_(activity) {}
   typedef smarthome::Status (*Telemetry)();
   void setTelemetry(Telemetry query) { telemetry_=query; }
+  // HBP validation diagnostics (read-only snapshot).
+  String diag() const {
+    const Slot* a=nullptr; for (const auto& s : slots_) if (s.used) { a = &s; break; }
+    const auto& ps = pipeline_.stats;
+    const char* err = raster_.diagError() ? raster_.diagError() : "";
+    char b[760];
+    snprintf(b, sizeof(b),
+      "\"activeId\":%u,\"docOpen\":%d,\"pipelined\":%d,\"pipeActive\":%d,\"pipeDone\":%d,\"pipeOk\":%d,\"stage\":%u,"
+      "\"inUsed\":%u,\"outUsed\":%u,\"inPeak\":%u,\"outPeak\":%u,"
+      "\"rState\":%u,\"rRow\":%u,\"rH\":%u,\"rW\":%u,\"rPages\":%u,\"rHbpLines\":%u,\"rHbpLen\":%u,\"rOutLen\":%u,\"rErr\":\"%s\",\"rIn\":%llu,"
+      "\"slot\":%d,\"sBody\":%u,\"sLastAge\":%u,\"sAccept\":%d,\"sHdr\":%d,\"chunked\":%d,\"sRemain\":%u",
+      unsigned(activeId_), int(documentOpen_), int(pipelined_), int(pipeline_.active()), int(pipeline_.done()),
+      int(pipeline_.succeeded()), unsigned(pipeline_.stage()),
+      unsigned(pipeline_.input.used()), unsigned(pipeline_.output.used()), unsigned(ps.inPeak), unsigned(ps.outPeak),
+      unsigned(raster_.diagState()), unsigned(raster_.diagRow()), unsigned(raster_.diagHeight()), unsigned(raster_.diagWidth()),
+      unsigned(raster_.diagPages()), unsigned(raster_.diagHbpLines()), unsigned(raster_.diagHbpLen()), unsigned(raster_.diagOutLen()),
+      err, (unsigned long long)raster_.diagInputBytes(),
+      a ? 1 : 0, a ? unsigned(a->bodyBytes) : 0u, a ? unsigned(millis() - a->last) : 0u,
+      a ? int(a->accepted) : 0, a ? int(a->headersDone) : 0, a ? int(a->chunked) : 0, a ? unsigned(a->remaining) : 0u);
+    return String(b);
+  }
   bool busy() const { return activeId_ != 0; }
   void begin() {
     if (!begun_) { listener_.begin(); listener_.setNoDelay(true); begun_ = true; }
@@ -30,9 +61,11 @@ class Server {
   // Configure before advertising, and only change capabilities between print jobs.
   void configure(bool air, bool color, bool duplex, const char *model, const char *deviceId = "", OutputLanguage language=OutputLanguage::Pcl5, bool pjl=true, const pjlcap::Details* details=nullptr, uint32_t revision=0) {
     if (busy()) return;
+    // HBP validation path supports A4 600 dpi monochrome simplex only.
+    if (language == OutputLanguage::Hbp) { color = false; duplex = false; }
     bool changed = air_ != air || color_ != color || duplex_ != duplex || model_ != model || deviceId_ != deviceId || language_!=language || usePjl_!=pjl;
-    if(profileRevision_!=revision||language_!=language){profileRevision_=revision;PrinterProfile next;next.fromPjl(details,(language==OutputLanguage::PclXL||language==OutputLanguage::PostScript)&&PwgRaster::highResolutionAvailable());if(!(next==profile_)){profile_=std::move(next);changed=true;}}
-    if(language_!=language) Serial.printf("[IPP] Output language: %s\n",outputLanguageName(language));
+    if(profileRevision_!=revision||language_!=language){profileRevision_=revision;PrinterProfile next;if(language==OutputLanguage::Hbp)next=PrinterProfile{};else next.fromPjl(details,(language==OutputLanguage::PclXL||language==OutputLanguage::PostScript)&&PwgRaster::highResolutionAvailable());if(!(next==profile_)){profile_=std::move(next);changed=true;}}
+    if(language_!=language) MP_LOG("[IPP] Output language: %s\n",outputLanguageName(language));
     air_ = air; color_ = color; duplex_ = duplex; model_ = model; deviceId_ = deviceId;
     language_=language; usePjl_=pjl;
     if(changed) staticAttributes_.clear();
@@ -49,7 +82,7 @@ class Server {
     // DNS-SD instance label is limited to 63 octets; never split UTF-8.
     if(instance.empty()||instance.size()>63)instance=host_.c_str();
     esp_err_t addErr=mdns_service_add(instance.c_str(),"_ipp","_tcp",631,nullptr,0);
-    Serial.printf("[mDNS] IPP instance: %s (%d)\n",instance.c_str(),int(addErr));
+    MP_LOG("[mDNS] IPP instance: %s (%d)\n",instance.c_str(),int(addErr));
     if(addErr!=0){advertised_=false;return;}
     MDNS.addServiceTxt("ipp", "tcp", "txtvers", "1");
     MDNS.addServiceTxt("ipp", "tcp", "qtotal", "1");
@@ -63,7 +96,7 @@ class Server {
     if (air_ && profile_.usable()) {
       MDNS.addServiceTxt("ipp", "tcp", "URF", urfCaps().c_str());
       esp_err_t err = mdns_service_subtype_add_for_host(nullptr, "_ipp", "_tcp", nullptr, "_universal");
-      Serial.printf("[AirPrint] _universal subtype: %d\n", int(err));
+      MP_LOG("[AirPrint] _universal subtype: %d\n", int(err));
     }
     advertised_ = true;
   }
@@ -156,7 +189,7 @@ class Server {
   std::string uri() const { return std::string("ipp://") + address().c_str() + ":631/ipp/print"; }
   void close(Slot &s) { s.client.stop(); s.reset(); }
   void httpError(Slot &s, const char *status) {
-    Serial.printf("[IPP] HTTP error: %s\n", status);
+    MP_LOG("[IPP] HTTP error: %s\n", status);
     if (s.jobId && activeId_ == s.jobId) failActive("document-format-error");
     s.client.printf("HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status);
     close(s);
@@ -167,12 +200,12 @@ class Server {
     s.client.write(response.bytes.data(), response.bytes.size()); close(s);
   }
   void status(Slot &s, uint16_t code, const char *message = nullptr) {
-    if(code>=0x0400) Serial.printf("[IPP] Error 0x%04x, operation=0x%04x: %s\n",unsigned(code),unsigned(s.request.operation),message?message:"");
+    if(code>=0x0400) MP_LOG("[IPP] Error 0x%04x, operation=0x%04x: %s\n",unsigned(code),unsigned(s.request.operation),message?message:"");
     Response r(s.request, code);
     if (message) r.text(0x41, "status-message", message);
     respond(s, r);
   }
-  void startPipeline(){pipelined_=pipeline_.start(profile_.supports(1200));Serial.printf("[IPP] Raster pipeline=%u, stream accel=%u\n",unsigned(pipelined_),unsigned(MOBILE_PRINT_STREAM_ACCEL));}
+  void startPipeline(){pipelined_=pipeline_.start(profile_.supports(1200));MP_LOG("[IPP] Raster pipeline=%u, stream accel=%u\n",unsigned(pipelined_),unsigned(MOBILE_PRINT_STREAM_ACCEL));}
   void abortRaster(){
     if(pipelined_){pipeline_.stop();raster_.reset();} // discard unsent suffix; never replay/trailer after dropped bytes
     else raster_.abort();
@@ -181,6 +214,15 @@ class Server {
   void failActive(const char *reason) {
     Job *j = job(activeId_);
     if (j) { j->state = 8; j->reason = reason; }
+    {
+      const auto& q=pipeline_.stats;
+      MP_LOG("[IPP] fail reason=%s pipeAct=%u done=%u pipelined=%u stage=%u inUsed=%u outUsed=%u inPeak=%u outPeak=%u feed=%lu drain=%lu outWait=%lu inWait=%lu usb=%lu rState=%u rRow=%u rPages=%u rHbpLines=%u rHbpLen=%u rOutLen=%u rErr=%s\n",
+        reason,unsigned(pipeline_.active()),unsigned(pipeline_.done()),unsigned(pipelined_),unsigned(pipeline_.stage()),
+        unsigned(pipeline_.input.used()),unsigned(pipeline_.output.used()),unsigned(q.inPeak),unsigned(q.outPeak),
+        (unsigned long)(q.feed/1000),(unsigned long)(q.drain/1000),(unsigned long)(q.outputWait/1000),(unsigned long)(q.inputWait/1000),(unsigned long)(q.usbSubmit/1000),
+        unsigned(raster_.diagState()),unsigned(raster_.diagRow()),unsigned(raster_.diagPages()),unsigned(raster_.diagHbpLines()),
+        unsigned(raster_.diagHbpLen()),unsigned(raster_.diagOutLen()),raster_.diagError()?raster_.diagError():"");
+    }
     abortRaster(); flush_(); releaseActive();
   }
   const Request* jobQuery_=nullptr;
@@ -348,7 +390,7 @@ class Server {
   }
   void dispatch(Slot &s) {
     const Request &q = s.request;
-    if(PRINTSERVER_DEBUG || q.status) Serial.printf("[IPP] operation=0x%04x request=%u format=%s status=0x%04x\n",
+    if(PRINTSERVER_DEBUG || q.status) MP_LOG("[IPP] operation=0x%04x request=%u format=%s status=0x%04x\n",
                   unsigned(q.operation), unsigned(q.id), q.format.c_str(), unsigned(q.status));
     const uint16_t validation = validate(q);
     if (validation) { status(s, validation, "Unsupported format or printer settings; use advertised A4 capabilities"); return; }
@@ -411,7 +453,7 @@ class Server {
     int nl = s.headers.indexOf('\n');
     String first = s.headers.substring(0, nl); first.trim();
     if (!validIppRequestLine(first.c_str())) {
-      if(PRINTSERVER_DEBUG)Serial.printf("[IPP] Rejected request line: %.160s\n",first.c_str());
+      if(PRINTSERVER_DEBUG)MP_LOG("[IPP] Rejected request line: %.160s\n",first.c_str());
       httpError(s, "404 Not Found"); return false;
     }
     bool hasLength = false, hasType = false, expect = false, transfer = false;
@@ -508,7 +550,7 @@ class Server {
     if (activeId_ != s.jobId) { status(s, NotPossible, "Job canceled or aborted"); return; }
     bool valid = alreadyFinished || raster_.finish();
     if (!valid) {
-      Serial.printf("[IPP] Raster error: %s\n", raster_.error());
+      MP_LOG("[IPP] Raster error: %s\n", raster_.error());
       // finish() also flushes buffered rows, so a USB failure can surface here.
       const bool usb = raster_.usbError();
       failActive(usb ? "aborted-by-system" : "document-format-error");
@@ -520,35 +562,35 @@ class Server {
     if (!flush_()) { failActive("aborted-by-system"); status(s, InternalError, "USB transfer failed"); return; }
     const uint64_t flushUs=rasterClockUs()-flushStart;
     Job *j = job(s.jobId); j->state = 9; j->reason = "none";
-    Serial.printf("[IPP] Job %u: %u pages transferred to USB (physical completion not tracked)\n", unsigned(j->id), unsigned(raster_.pages()));
-    Serial.printf("[IPP] Stream blocks=%lu, block size=%u bytes, XL peak band=%u bytes, RX reads=%lu, RX=%lu ms, raster drain incl USB=%lu ms\n",
+    MP_LOG("[IPP] Job %u: %u pages transferred to USB (physical completion not tracked)\n", unsigned(j->id), unsigned(raster_.pages()));
+    MP_LOG("[IPP] Stream blocks=%lu, block size=%u bytes, XL peak band=%u bytes, RX reads=%lu, RX=%lu ms, raster drain incl USB=%lu ms\n",
       (unsigned long)raster_.outputWrites(),unsigned(RasterOutputBlock),unsigned(raster_.xlPeakCapacity()),(unsigned long)rxReads_,
       (unsigned long)(rxUs_/1000),(unsigned long)((pipelined_?pipeline_.stats.drain:drainUs_)/1000));
-    Serial.printf("[IPP] Raster input=%llu bytes; %s output=%llu bytes; PCL5 rows Mode2=%u Mode3=%u; job time=%lu ms\n",
+    MP_LOG("[IPP] Raster input=%llu bytes; %s output=%llu bytes; PCL5 rows Mode2=%u Mode3=%u; job time=%lu ms\n",
                   (unsigned long long)raster_.inputBytes(), outputLanguageName(raster_.language()), (unsigned long long)raster_.pclBytes(),
                   unsigned(raster_.mode2Rows()), unsigned(raster_.mode3Rows()),
                   (unsigned long)(millis() - activeSince_));
     if(raster_.language()==OutputLanguage::PclXL)
-      Serial.printf("[IPP] PCL XL adaptive=%u; bands=%u; rows Raw=%u RLE=%u DeltaRow=%u blank skipped=%u\n",
+      MP_LOG("[IPP] PCL XL adaptive=%u; bands=%u; rows Raw=%u RLE=%u DeltaRow=%u blank skipped=%u\n",
                   unsigned(raster_.xlAdaptive()),unsigned(raster_.xlBands()),
                   unsigned(raster_.xlRawRows()),unsigned(raster_.xlRleRows()),
                   unsigned(raster_.xlDeltaRows()),unsigned(raster_.xlWhiteRows()));
     if(raster_.language()==OutputLanguage::Pcl5)
-      Serial.printf("[IPP] PCL5 cropped bands=%u; bands=%u; rows Raw=%u Mode2=%u Mode3=%u blank skipped=%u\n",
+      MP_LOG("[IPP] PCL5 cropped bands=%u; bands=%u; rows Raw=%u Mode2=%u Mode3=%u blank skipped=%u\n",
                   unsigned(raster_.bandsActive()),unsigned(raster_.bands()),unsigned(raster_.pclRawRows()),
                   unsigned(raster_.mode2Rows()),unsigned(raster_.mode3Rows()),unsigned(raster_.whiteRows()));
     if(raster_.language()==OutputLanguage::PostScript)
-      Serial.printf("[IPP] PS adaptive=%u; bands=%u; Flate=%u RLE=%u Flate replay=%u blank skipped=%u\n",
+      MP_LOG("[IPP] PS adaptive=%u; bands=%u; Flate=%u RLE=%u Flate replay=%u blank skipped=%u\n",
                   unsigned(raster_.bandsActive()),unsigned(raster_.bands()),unsigned(raster_.psFlateBands()),
                   unsigned(raster_.psRleBands()),unsigned(raster_.psDoublePassBands()),unsigned(raster_.whiteRows()));
     const auto& t=raster_.timings();
     const auto& p=pipeline_.stats;
-    if(!pipelined_)Serial.printf("[IPP] Single-core fallback: feed/finish timing not measured\n");
-    Serial.printf("[IPP] Profile mode=%s feed=%lu ms drain=%lu ms finish=%lu ms span=%lu RLE=%lu Delta=%lu Flate=%lu ms\n",
+    if(!pipelined_)MP_LOG("[IPP] Single-core fallback: feed/finish timing not measured\n");
+    MP_LOG("[IPP] Profile mode=%s feed=%lu ms drain=%lu ms finish=%lu ms span=%lu RLE=%lu Delta=%lu Flate=%lu ms\n",
        pipelined_?"dual":"single",(unsigned long)(pipelined_?p.feed/1000:0),
        (unsigned long)((pipelined_?p.drain:drainUs_)/1000),(unsigned long)(pipelined_?p.finish/1000:0),
        (unsigned long)(t.span/1000),(unsigned long)(t.rle/1000),(unsigned long)(t.delta/1000),(unsigned long)(t.flate/1000));
-    if(pipelined_)Serial.printf("[IPP] Pipeline input wait=%lu ms output wait=%lu ms USB submit=%lu ms final flush=%lu ms peak in/out=%u/%u of 8; queues=%u/%u KiB\n",
+    if(pipelined_)MP_LOG("[IPP] Pipeline input wait=%lu ms output wait=%lu ms USB submit=%lu ms final flush=%lu ms peak in/out=%u/%u of 8; queues=%u/%u KiB\n",
       (unsigned long)(p.inputWait/1000),(unsigned long)(p.outputWait/1000),(unsigned long)(p.usbSubmit/1000),(unsigned long)(flushUs/1000),unsigned(p.inPeak),unsigned(p.outPeak),unsigned(8*RasterInputBlock/1024),unsigned(8*RasterOutputBlock/1024));
     Response r(s.request); appendJob(r, *j); releaseActive(); respond(s, r);
   }
@@ -556,7 +598,7 @@ class Server {
     auto rasterFailure=[&](){
       // Only inspect worker-owned state after done acquire.
       const bool usb=raster_.usbError();
-      Serial.printf("[IPP] Raster error: %s\n",raster_.error()?raster_.error():"pipeline failure");
+      MP_LOG("[IPP] Raster error: %s\n",raster_.error()?raster_.error():"pipeline failure");
       failActive(usb?"aborted-by-system":"document-format-error");
       status(s,usb?InternalError:BadRequest,usb?"USB transfer failed":"Invalid or truncated raster");
     };
@@ -565,9 +607,13 @@ class Server {
     // calls, with configured output blocks and no speculative replay.
     for(unsigned k=0;k<8;++k){
       size_t n=0;const uint8_t* p=pipeline_.output.peek(n);if(!p)break;
+      MP_LOG("[IPP] usb block n=%u outUsed=%u inUsed=%u stage=%u\n",unsigned(n),unsigned(pipeline_.output.used()),unsigned(pipeline_.input.used()),unsigned(pipeline_.stage()));
       bool ok;
       {RasterMeasure t(pipeline_.stats.usbSubmit);ok=write_(p,n);}
-      if(!ok){failActive("aborted-by-system");status(s,InternalError,"USB transfer failed");return;}
+      if(!ok){
+        MP_LOG("[IPP] usb write failed n=%u err=%s rErr=%s rRow=%u rHbpLines=%u\n",unsigned(n),raster_.error()?raster_.error():"", "", unsigned(raster_.diagRow()),unsigned(raster_.diagHbpLines()));
+        failActive("aborted-by-system");status(s,InternalError,"USB transfer failed");return;
+      }
       pipeline_.output.consume();s.last=millis();
     }
     if(pipeline_.done()){
@@ -576,6 +622,11 @@ class Server {
       pipeline_.stop();complete(s,true);return;
     }
     if(uint32_t(millis()-s.last)>30000){
+      const auto& q=pipeline_.stats;
+      MP_LOG("[IPP] timeout stage=%u inUsed=%u outUsed=%u inPeak=%u outPeak=%u feed=%lu drain=%lu outWait=%lu inWait=%lu usb=%lu rRow=%u rState=%u rPages=%u rHbpLines=%u rErr=%s\n",
+        unsigned(pipeline_.stage()),unsigned(pipeline_.input.used()),unsigned(pipeline_.output.used()),unsigned(q.inPeak),unsigned(q.outPeak),
+        (unsigned long)(q.feed/1000),(unsigned long)(q.drain/1000),(unsigned long)(q.outputWait/1000),(unsigned long)(q.inputWait/1000),(unsigned long)(q.usbSubmit/1000),
+        unsigned(raster_.diagRow()),unsigned(raster_.diagState()),unsigned(raster_.diagPages()),unsigned(raster_.diagHbpLines()),raster_.diagError()?raster_.diagError():"");
       failActive("job-data-timeout");httpError(s,"408 Request Timeout");return;
     }
     if(s.bodyDone)return;
@@ -676,7 +727,7 @@ class Server {
         }
       } else {
         if (!raster_.feed(uint8_t(b))) {
-          Serial.printf("[IPP] Raster error: %s\n", raster_.error());
+          MP_LOG("[IPP] Raster error: %s\n", raster_.error());
           const bool usb = raster_.usbError();
           failActive(usb ? "aborted-by-system" : "document-format-error");
           status(s, usb ? InternalError : BadRequest, usb ? "USB transfer failed" : "Unsupported or malformed raster"); return;

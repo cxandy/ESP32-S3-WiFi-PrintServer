@@ -1,5 +1,5 @@
 #pragma once
-// Streaming PWG/URF -> PCL 5, PCL XL, PostScript: A4, 600/1200 dpi (legacy 300 decoder for native regression), simplex or duplex.
+// Streaming PWG/URF -> PCL 5, PCL XL, PostScript, Brother HBP: A4, 600/1200 dpi (legacy 300 decoder for native regression), simplex or duplex.
 // Format reference: PWG 5102.4-2012, sections 4.2-4.4.
 #include <stdint.h>
 #include <stddef.h>
@@ -201,11 +201,11 @@ class PwgRaster {
   struct Profile{uint64_t span=0,rle=0,delta=0,flate=0;};
   const Profile& timings()const{return timing_;}
   explicit PwgRaster(Writer writer) : writer_(writer) { reset(); }
-  ~PwgRaster() { free(xlBand_); releaseRawBand(); releaseHighRes(); }
+  ~PwgRaster() { free(xlBand_); releaseRawBand(); releaseHighRes(); releaseHbp(); }
   PwgRaster(const PwgRaster&)=delete;
   PwgRaster& operator=(const PwgRaster&)=delete;
   void reset() {
-    releaseHighRes(); releaseRawBand(); bandActive_=false; bandCount_=bandWhite_=pclRaw_=psFlate_=psRle_=psDouble_=0;timing_=Profile{};
+    releaseHighRes(); releaseRawBand(); releaseHbp(); bandActive_=false; bandCount_=bandWhite_=pclRaw_=psFlate_=psRle_=psDouble_=0;timing_=Profile{};
     releaseXlBand(); xlAdaptive_=false; xlRawRows_=xlRleRows_=xlDeltaRows_=xlWhiteRows_=xlBands_=0;
     state_ = Sync; pos_ = rowPos_ = row_ = pages_ = repeat_ = run_ = 0;
     urf_ = false; expectedPages_ = 0; pixelPos_ = 0; colorPage_ = false;
@@ -226,6 +226,16 @@ class PwgRaster {
   uint32_t xlDeltaRows() const { return xlDeltaRows_; }
   uint32_t xlWhiteRows() const { return xlWhiteRows_; }
   uint32_t outputWrites()const{return outputWrites_;}
+  uint32_t diagState() const { return uint32_t(state_); }
+  uint32_t diagRow() const { return uint32_t(row_); }
+  uint32_t diagHeight() const { return height_; }
+  uint32_t diagWidth() const { return width_; }
+  uint32_t diagPages() const { return pages_; }
+  size_t diagHbpLines() const { return hbpBlockLines_; }
+  size_t diagHbpLen() const { return hbpBlockLen_; }
+  size_t diagOutLen() const { return outLen_; }
+  const char* diagError() const { return error_; }
+  uint64_t diagInputBytes() const { return inputBytes_; }
   size_t xlPeakCapacity()const{return xlPeakCapacity_;}
   static bool highResolutionAvailable(){
 #if defined(ARDUINO_ARCH_ESP32)
@@ -361,7 +371,9 @@ class PwgRaster {
   bool drain() {
     if (error_) return false;
     if (state_ != Emit) return true;
-    if (row_ >= margin_ && row_ < height_ - margin_) {
+    if (language_ == OutputLanguage::Hbp) {
+      if (!hbpEmitRow()) return false;
+    } else if (row_ >= margin_ && row_ < height_ - margin_) {
       const uint32_t outWidth = width_ - 2 * margin_;
       if (colorPage_ && language_ != OutputLanguage::Pcl5) {
         const uint8_t *rgb=rowData_+3*margin_;
@@ -410,7 +422,9 @@ class PwgRaster {
     if (--repeat_) return true;
     if (row_ == height_) {
       blankRows_ = 0; // trailing white rows never need to be printed
-      if(bandActive_) {
+      if (language_ == OutputLanguage::Hbp) {
+        if(!hbpEndPage())return false;
+      } else if(bandActive_) {
         if(!emitRawBand())return false;
         if(language_==OutputLanguage::PclXL) {
           if(!xlU16(1,0x31)||!xlOp(0x44))return false;
@@ -437,7 +451,7 @@ class PwgRaster {
       if(n<=0||size_t(n)>=sizeof(trailer)||!text(trailer))return false;
     }
     const bool ok=closeLanguage() && flushOut();
-    releaseXlBand(); releaseRawBand(); releaseHighRes();
+    releaseXlBand(); releaseRawBand(); releaseHighRes(); releaseHbp();
     return ok;
   }
   void abort() {
@@ -585,6 +599,8 @@ class PwgRaster {
     return write(b,sizeof(b));
   }
   bool closeLanguage() {
+    if(language_==OutputLanguage::Hbp)
+      return text("\033%-12345X@PJL\n@PJL EOJ NAME=\"IPP\"\n\033%-12345X\n");
     return !usePjl_ || text("\033%-12345X@PJL EOJ NAME=\"IPP\"\r\n\033%-12345X");
   }
   bool startOtherJob() {
@@ -704,7 +720,7 @@ class PwgRaster {
   void initRawBand() {
     if(language_==OutputLanguage::Pcl5 && (!MOBILE_PRINT_PCL5_BANDS || (colorPage_&&!MOBILE_PRINT_PCL5_RGB_BANDS)))return;
     if(language_==OutputLanguage::PostScript && !MOBILE_PRINT_PS_BANDS)return;
-    if(language_==OutputLanguage::None||language_==OutputLanguage::PclXL)return;
+    if(language_!=OutputLanguage::Pcl5&&language_!=OutputLanguage::PostScript)return;
     const size_t extra=language_==OutputLanguage::PostScript&&MOBILE_PRINT_PS_FLATE ? 4096 : 0;
     // Keep PS bands <=65535 for the portable Deflate encoder.
     const size_t caps[]={65520,32768,16384};
@@ -1034,6 +1050,188 @@ class PwgRaster {
     }
     ++xlRawRows_;return write(p,n)&&write(zeros,pad);
   }
+  // ---- Brother HBP encoder ------------------------------------------------
+  // Wire format and line/block encoding were ported from brlaser
+  // (https://github.com/pdewacht/brlaser, src/job.cc, src/line.cc,
+  // src/block.h), Copyright 2013 Peter De Wachter. brlaser is licensed under
+  // GPL-2.0-or-later, so this HBP encoder portion is likewise distributed
+  // under GPL-2.0-or-later and must not be relicensed under the repository's
+  // MIT license.
+  //
+  // Brother HBP (host-based printer) raster stream, as used by the MFC-7420.
+  // brlaser drives this engine through a PPD with HWMargins 8 8 8 16 pt, so
+  // CUPS hands it a 600 dpi raster of only the printable area: 4832x6816 px
+  // (604 bytes/row) cut from the 4960x7016 full A4 page (x=64, y=133).
+  // Rows are encoded into <=64-line blocks with the 1030m line-edit format;
+  // each block starts with an absolute line. Verified on an MFC-7420: the
+  // 604-byte stream prints, while a 620-byte full-width stream stalled USB.
+  static constexpr size_t hbpMaxBlock = 16350;
+  static constexpr uint32_t hbpPrintW = 4832, hbpPrintH = 6816;
+  static constexpr uint32_t hbpPrintX = 64, hbpPrintY = 133;
+  uint8_t *hbpBuf_=nullptr,*hbpRef_=nullptr,*hbpBlock_=nullptr,*hbpEnc_=nullptr;
+  size_t hbpWidth_=0,hbpRowBytes_=0,hbpBlockLen_=0;
+  uint32_t hbpX_=hbpPrintX,hbpY_=hbpPrintY;
+  unsigned hbpBlockLines_=0;
+  void releaseHbp() {
+    free(hbpBuf_); hbpBuf_=hbpRef_=hbpBlock_=hbpEnc_=nullptr;
+    hbpWidth_=hbpRowBytes_=hbpBlockLen_=0; hbpBlockLines_=0;
+    hbpX_=hbpPrintX; hbpY_=hbpPrintY;
+  }
+  static size_t hbpOverflow(int v,uint8_t* out) {
+    size_t o=0;
+    if(v>=0) {
+      if(v<255) out[o++]=uint8_t(v);
+      else {
+        do { out[o++]=255; v-=255; } while(v>=255);
+        out[o++]=uint8_t(v);
+      }
+    }
+    return o;
+  }
+  static size_t hbpSubstitute(int offset,const uint8_t* src,size_t bytes,uint8_t* out) {
+    const int count=int(bytes)-1;
+    const int offsetLow=offset<15?offset:15;
+    const int countLow=count<7?count:7;
+    size_t o=0;
+    out[o++]=uint8_t((offsetLow<<3)|countLow);
+    o+=hbpOverflow(offset-15,out+o);
+    o+=hbpOverflow(count-7,out+o);
+    memcpy(out+o,src,bytes); o+=bytes;
+    return o;
+  }
+  static size_t hbpRepeat(int offset,int count,uint8_t value,uint8_t* out) {
+    count-=2;
+    const int offsetLow=offset<3?offset:3;
+    const int countLow=count<31?count:31;
+    size_t o=0;
+    out[o++]=uint8_t(0x80|(offsetLow<<5)|countLow);
+    o+=hbpOverflow(offset-3,out+o);
+    o+=hbpOverflow(count-31,out+o);
+    out[o++]=value;
+    return o;
+  }
+  static size_t hbpAbsolute(const uint8_t* line,size_t n,uint8_t* out) {
+    bool allZero=true;
+    for(size_t i=0;i<n;++i) if(line[i]) { allZero=false; break; }
+    if(allZero) { out[0]=0xFF; return 1; }
+    out[0]=1;
+    return 1+hbpSubstitute(0,line,n,out+1);
+  }
+  static size_t hbpDelta(const uint8_t* line,const uint8_t* ref,size_t n,uint8_t* out) {
+    bool allZero=true;
+    for(size_t i=0;i<n;++i) if(line[i]) { allZero=false; break; }
+    if(allZero) { out[0]=0xFF; return 1; }
+    size_t o=1,lineIt=0,refIt=0,end=n;
+    unsigned edits=0;
+    while(end && line[end-1]==ref[end-1]) --end;
+    while(true) {
+      int offset=0;
+      while(lineIt<end && line[lineIt]==ref[refIt]) { ++lineIt; ++refIt; ++offset; }
+      if(lineIt==end) break;
+      if(++edits==254) {
+        o+=hbpSubstitute(offset,line+lineIt,end-lineIt,out+o);
+        break;
+      }
+      size_t substitute=0;
+      if(lineIt+1<end) {
+        size_t it1=lineIt,it2=refIt,next1=lineIt+1,next2=refIt+1,prev1=lineIt;
+        bool found=false;
+        while(next1<end) {
+          if(line[it1]==ref[it2] && line[next1]==ref[next2]) { substitute=it1-lineIt; found=true; break; }
+          if(line[it1]==line[next1] && line[it1]==line[prev1]) { substitute=prev1-lineIt; found=true; break; }
+          prev1=it1; it1=next1; it2=next2; ++next1; ++next2;
+        }
+        if(!found) substitute=end-lineIt;
+      } else substitute=1;
+      if(substitute) {
+        o+=hbpSubstitute(offset,line+lineIt,substitute,out+o);
+        lineIt+=substitute; refIt+=substitute;
+      } else {
+        size_t repeat=1;
+        while(lineIt+repeat<end && line[lineIt+repeat]==line[lineIt]) ++repeat;
+        o+=hbpRepeat(offset,int(repeat),line[lineIt],out+o);
+        lineIt+=repeat; refIt+=repeat;
+      }
+    }
+    out[0]=uint8_t(edits);
+    return o;
+  }
+  bool hbpFlushBlock() {
+    if(!hbpBlockLines_) return true;
+    char header[24];
+    int n=snprintf(header,sizeof(header),"%uw",unsigned(hbpBlockLen_+2));
+    if(n<=0||size_t(n)>=sizeof(header)) return fail("HBP block header");
+    uint8_t prefix[2]={0,uint8_t(hbpBlockLines_)};
+    if(!write(reinterpret_cast<const uint8_t*>(header),size_t(n)) ||
+       !write(prefix,sizeof(prefix)) || !write(hbpBlock_,hbpBlockLen_)) return false;
+    hbpBlockLen_=0; hbpBlockLines_=0;
+    return true;
+  }
+  bool hbpEmitRow() {
+    if(!hbpBuf_) return fail("HBP buffers unavailable");
+    if(row_<hbpY_ || row_>=hbpY_+hbpPrintH) return true; // outside printable area
+    rasterMonoBits(rowData_,bits_,hbpPrintW,hbpX_,row_,depth_,colorSpace_==3);
+    if(hbpBlockLines_>=64 && !hbpFlushBlock()) return false;
+    bool absolute=hbpBlockLines_==0;
+    size_t encoded=absolute?hbpAbsolute(bits_,hbpRowBytes_,hbpEnc_)
+                          :hbpDelta(bits_,hbpRef_,hbpRowBytes_,hbpEnc_);
+    if(!absolute && hbpBlockLen_+encoded>=hbpMaxBlock) {
+      if(!hbpFlushBlock()) return false;
+      encoded=hbpAbsolute(bits_,hbpRowBytes_,hbpEnc_);
+      absolute=true;
+    }
+    if(hbpBlockLen_+encoded>=hbpMaxBlock) return fail("HBP block overflow");
+    memcpy(hbpBlock_+hbpBlockLen_,hbpEnc_,encoded);
+    hbpBlockLen_+=encoded; ++hbpBlockLines_;
+    memcpy(hbpRef_,bits_,hbpRowBytes_);
+    return true;
+  }
+  bool hbpEndPage() {
+    if(!hbpFlushBlock()) return false;
+    if(!text("1030M\f")) return false;
+    pageOpen_=false;
+    return true;
+  }
+  bool openHbpPage() {
+    if(dpi_!=600) return fail("HBP supports 600 dpi only");
+    if(colorPage_) return fail("HBP supports monochrome raster only");
+    if(duplex_) return fail("HBP duplex unsupported");
+    if(started_ && width_!=hbpWidth_) return fail("HBP page geometry changed");
+    if(width_<hbpPrintW || height_<hbpPrintH) return fail("HBP page too small");
+    if(!hbpBuf_) {
+      const size_t rb=hbpPrintW/8;
+      const size_t enc=8*rb+128;
+      hbpBuf_=allocPsram(rb+hbpMaxBlock+enc);
+      if(!hbpBuf_) return fail("HBP buffers unavailable");
+      hbpWidth_=width_; hbpRowBytes_=rb;
+      hbpRef_=hbpBuf_; hbpBlock_=hbpRef_+rb; hbpEnc_=hbpBlock_+hbpMaxBlock;
+    }
+    // Crop like CUPS does for the brlaser PPD: 8 pt left/right, 16 pt top,
+    // 8 pt bottom. For 4960x7016 that is x=64, y=133 (bottom 67 px unused).
+    hbpX_=(width_-hbpPrintW)/2;
+    hbpY_=height_-hbpPrintH-67;
+    if(!started_) {
+      uint8_t zeros[128]; memset(zeros,0,sizeof(zeros));
+      if(!write(zeros,sizeof(zeros)) ||
+         !text("\033%-12345X@PJL\n@PJL JOB NAME=\"IPP\"\n") ||
+         !text("\033%-12345X@PJL\n"
+               "@PJL SET RAS1200MODE = FALSE\n"
+               "@PJL SET RESOLUTION = 600\n"
+               "@PJL SET ECONOMODE = OFF\n"
+               "@PJL SET SOURCETRAY = AUTO\n"
+               "@PJL SET MEDIATYPE = PLAIN\n"
+               "@PJL SET PAPER = A4\n"
+               "@PJL SET PAGEPROTECT = AUTO\n"
+               "@PJL SET ORIENTATION = PORTRAIT\n"
+               "@PJL ENTER LANGUAGE = PCL\n"
+               "\033E\033&l1X")) return false;
+      started_=true; sessionDpi_=dpi_;
+    }
+    if(!text("\033*b1030m")) return false;
+    hbpBlockLen_=0; hbpBlockLines_=0;
+    pageOpen_=true;
+    return true;
+  }
   bool openPage() {
     if (urf_) {
       width_ = be32(header_ + 12); height_ = be32(header_ + 16);
@@ -1078,6 +1276,7 @@ class PwgRaster {
     previousColor_ = colorPage_;
     if (pages_ >= 1000) return fail("Too many pages");
     if(language_==OutputLanguage::None) return fail("No supported printer language selected");
+    if(language_==OutputLanguage::Hbp) return openHbpPage();
     if(!started_)initRawBand();
     if(language_!=OutputLanguage::Pcl5) return openOtherPage();
     if (!started_) {
